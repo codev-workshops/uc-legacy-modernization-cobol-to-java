@@ -1,13 +1,15 @@
 package com.carddemo.batch.cbact01c;
 
-import java.io.BufferedOutputStream;
 import java.io.Closeable;
 import java.io.IOException;
 import java.io.OutputStream;
 import java.nio.file.Files;
 import java.nio.file.Path;
 
-/** Writes a {@code RECFM=FB} dataset: fixed-length records with no separators. */
+/**
+ * Writes a {@code RECFM=FB} dataset: fixed-length records with no separators. Unbuffered, so a
+ * failure (for example a full disk) is reported by the {@code WRITE} that hits it, as in COBOL.
+ */
 public final class FixedRecordWriter implements Closeable {
 
   private final OutputStream out;
@@ -21,7 +23,7 @@ public final class FixedRecordWriter implements Closeable {
    * @throws IOException if the file cannot be created
    */
   public FixedRecordWriter(Path path, int recordLength) throws IOException {
-    this.out = new BufferedOutputStream(Files.newOutputStream(path));
+    this.out = Files.newOutputStream(path);
     this.recordLength = recordLength;
   }
 

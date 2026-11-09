@@ -11,8 +11,17 @@ public final class FileStatus {
   /** Successful completion. */
   public static final String OK = "00";
 
+  /** {@code READ} reached the end of the file ({@code AT END}). */
+  public static final String END_OF_FILE = "10";
+
+  /** Keyed {@code READ}: no record with that key ({@code INVALID KEY}). */
+  public static final String RECORD_NOT_FOUND = "23";
+
   /** Permanent I/O error. */
   public static final String PERMANENT_ERROR = "30";
+
+  /** {@code WRITE} beyond the space available to a sequential file (disk full). */
+  public static final String BOUNDARY_VIOLATION = "34";
 
   /** {@code OPEN} of a file that does not exist. */
   public static final String FILE_NOT_FOUND = "35";
@@ -30,8 +39,14 @@ public final class FileStatus {
     return e instanceof NoSuchFileException ? FILE_NOT_FOUND : forOutput(e);
   }
 
-  /** Maps a failure to open or write an output file to its file status. */
+  /**
+   * Maps a failure to open or write an output file to its file status. {@code ENOSPC} becomes
+   * {@code 34}, as GnuCOBOL reports it; the JDK exposes it only through the message text.
+   */
   static String forOutput(IOException e) {
+    if (e.getMessage() != null && e.getMessage().contains("No space left on device")) {
+      return BOUNDARY_VIOLATION;
+    }
     if (e instanceof AccessDeniedException) {
       return OPEN_NOT_PERMITTED;
     }

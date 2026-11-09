@@ -178,4 +178,65 @@ class AccountExtractJobTest {
             ""),
         log.toString(StandardCharsets.ISO_8859_1));
   }
+
+  @Test
+  void readFailureAbendsLike1000AcctfileGetNext(@TempDir Path dir) {
+    ByteArrayOutputStream sysout = new ByteArrayOutputStream();
+    AccountInput failing =
+        new AccountInput() {
+          @Override
+          public ReadResult readNext() {
+            return new ReadResult.Failed(FileStatus.PERMANENT_ERROR);
+          }
+
+          @Override
+          public void close() {}
+        };
+    AccountExtractJob job =
+        new AccountExtractJob(
+            new JobOptions(RdwFormat.ZOS, CycleDebitPolicy.LEGACY),
+            new PrintStream(sysout, true, StandardCharsets.ISO_8859_1),
+            path -> failing);
+    AbendException abend =
+        assertThrows(
+            AbendException.class,
+            () ->
+                job.run(
+                    new AccountExtractJob.Datasets(
+                        dir.resolve("acct"),
+                        dir.resolve("OUTFILE"),
+                        dir.resolve("ARRYFILE"),
+                        dir.resolve("VBRCFILE"))));
+    assertAll(
+        () -> assertEquals(FileStatus.PERMANENT_ERROR, abend.fileStatus()),
+        () ->
+            assertEquals(
+                String.join(
+                    System.lineSeparator(),
+                    "START OF EXECUTION OF PROGRAM CBACT01C",
+                    "ERROR READING ACCOUNT FILE",
+                    "FILE STATUS IS: NNNN0030",
+                    "ABENDING PROGRAM",
+                    ""),
+                sysout.toString(StandardCharsets.ISO_8859_1)));
+  }
+
+  @Test
+  void variableRecordsAreDisplayedAndSized() throws IOException {
+    ByteArrayOutputStream sysout = new ByteArrayOutputStream();
+    AccountExtractJob job =
+        new AccountExtractJob(
+            new JobOptions(RdwFormat.ZOS, CycleDebitPolicy.LEGACY),
+            new PrintStream(sysout, true, StandardCharsets.ISO_8859_1));
+    Account account = Account.parse(record("00000000001", "00000001940{", "00000000000{"));
+    AccountExtractJob.VariableRecords records = job.toVariableRecords(account);
+    assertAll(
+        () -> assertEquals(12, records.statusRecord().toBytes().length),
+        () -> assertEquals(39, records.balanceRecord().toBytes().length),
+        () ->
+            assertTrue(
+                sysout
+                    .toString(StandardCharsets.ISO_8859_1)
+                    .startsWith("VBRC-REC1:00000000001Y" + System.lineSeparator())));
+  }
 }

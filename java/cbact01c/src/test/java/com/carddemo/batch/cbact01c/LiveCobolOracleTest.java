@@ -10,7 +10,7 @@ import java.nio.file.Path;
 import java.util.concurrent.TimeUnit;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
-import org.junit.jupiter.params.provider.ValueSource;
+import org.junit.jupiter.params.provider.EnumSource;
 
 /**
  * Recompiles and reruns the COBOL program with GnuCOBOL and checks the committed golden files are
@@ -21,20 +21,17 @@ class LiveCobolOracleTest {
   private static final Path ORACLE = Path.of("src/test/cobol/run-oracle.sh");
 
   @ParameterizedTest
-  @ValueSource(strings = {"sample", "edge"})
-  void goldenFilesAreCurrent(String scenario, @TempDir Path dir) throws Exception {
+  @EnumSource(OracleScenario.class)
+  void goldenFilesAreCurrent(OracleScenario scenario, @TempDir Path dir) throws Exception {
     assumeTrue(cobcAvailable(), "GnuCOBOL (cobc) is not installed");
-    Path input =
-        scenario.equals("sample")
-            ? OracleOutput.SAMPLE_INPUT
-            : OracleOutput.INPUT.resolve("acctdata-edge.txt");
-    Process process =
-        new ProcessBuilder("bash", ORACLE.toString(), input.toString(), dir.toString())
-            .inheritIO()
-            .start();
+    ProcessBuilder builder =
+        new ProcessBuilder("bash", ORACLE.toString(), scenario.input.toString(), dir.toString())
+            .inheritIO();
+    builder.environment().putAll(scenario.oracleEnv);
+    Process process = builder.start();
     assertEquals(0, process.waitFor());
     OracleOutput live = OracleOutput.load(dir);
-    OracleOutput golden = OracleOutput.load(scenario);
+    OracleOutput golden = OracleOutput.load(scenario.goldenName);
     assertAll(
         () -> assertArrayEquals(golden.outFile(), live.outFile()),
         () -> assertArrayEquals(golden.arryFile(), live.arryFile()),

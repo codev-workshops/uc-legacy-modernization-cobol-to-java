@@ -68,7 +68,11 @@ sequential pass, Spring Batch adds nothing here yet).
 | `COBDATFT` + `CODATECN` | `DateFormatConverter.convert` returning a `Result` record |
 | `9910-DISPLAY-IO-STATUS` | `FileStatus.format` |
 | `9999-ABEND-PROGRAM` / `CEE3ABD` | `AbendException` (`U0999`); CLI exit status 16 |
-| KSDS sequential read | `AccountFile` (loads the unload, returns records in key order) |
+| KSDS sequential read | `AccountFile implements AccountInput`: ordered `NavigableMap` keyed by `ACCT-ID`; `readNext()` returns `sealed interface ReadResult` (`Found` = `00`, `EndOfFile` = `10`, `Failed` = other) |
+| KSDS keyed read (`INVALID KEY`, `23`) | `AccountFile.read(key)` → `Optional.empty()`; CBACT01C never does a keyed read, so `23` cannot occur in this program |
+| `1000-ACCTFILE-GET-NEXT` | `AccountExtractJob.getNextAccount` (status handling) + `processAccount` (the `PERFORM`s) |
+| `1500-POPUL-VBRC-RECORD` | `AccountExtractJob.toVariableRecords` |
+| `0000-ACCTFILE-OPEN` / `9000-ACCTFILE-CLOSE` | `openAccountFile` / `closeAccountFile` |
 | FB / VB `WRITE` | `FixedRecordWriter`, `VariableRecordWriter` + `RdwFormat` |
 | `PROCEDURE DIVISION` | `AccountExtractJob.run(Datasets)` |
 | `EXEC PGM=CBACT01C` + DD cards | `Cbact01cApplication` (4 path arguments) |
@@ -89,7 +93,7 @@ of COBOL working storage the program really depends on (D-1, D-3).
 | D-5 | **Input is the ASCII KSDS unload** (one 300-byte line per record, like `app/data/ASCII/acctdata.txt`). Records are sorted by key, short lines are padded with spaces, a line over 300 bytes or a duplicate key fails the open with status `39`. | A KSDS cannot hold either; failing loudly is safer than guessing. |
 | D-6 | **Invalid numeric data abends** with `AbendException("S0C7")`. COBOL may copy bad bytes through, or fail with a data exception, depending on compiler options. | The rewrite should not carry undefined behaviour forward silently. Not seen in the sample data. |
 | D-7 | **Abend → exception, CLI exit status 16.** The SYSOUT lines before the abend are identical to COBOL's; the process exit status cannot match z/OS (`U0999`), and GnuCOBOL reports 231 (999 mod 256). | A scheduler can map 16 to "job failed". |
-| D-8 | **I/O status mapping**: input not found → `35`; output directory missing → `30`; output is a directory / access denied → `37`; other I/O errors → `30`. These match what GnuCOBOL reports for the same failures. | Keeps the `ERROR OPENING …`/`FILE STATUS IS:` messages operators know. |
+| D-8 | **I/O status mapping**: input not found → `35`; output directory missing → `30`; output is a directory / access denied → `37`; disk full on `WRITE` (`ENOSPC`) → `34`; other I/O errors → `30`. Writers are unbuffered, so a failure is reported by the `WRITE` that hits it, after the same records COBOL wrote. These match what GnuCOBOL reports for the same failures. | Keeps the `ERROR OPENING …`/`FILE STATUS IS:` messages operators know. |
 | D-9 | **All outputs closed explicitly**, where COBOL closes only `ACCTFILE` and relies on implicit close. | Same file contents; no runtime warnings. |
 | D-10 | **SYSOUT reproduced in z/OS form**: numeric fields are shown as their stored bytes (`00000001940{`), the way Enterprise COBOL `DISPLAY`s a signed zoned field. | Operators' log parsers see the same text. |
 | D-12 | **Decimal values: exact, scale-insensitive, never silently truncated.** Every amount, display and COMP-3 alike, is a `SignedAmount` (`BigDecimal` plus an explicit sign flag, so −0 survives into both zoned `}` and packed `D` forms). Equality ignores scale (`2525` equals `2525.00`). Encoding uses `RoundingMode.UNNECESSARY` and a digit-count check, so a value with too many decimals or integer digits throws `ArithmeticException` instead of being cut down the way a COBOL `MOVE` would. | Every `MOVE` in CBACT01C is between identical pictures, or of a constant that fits, so COBOL never truncates here; an overflow in Java can only be a bug and should fail loudly. Scale-sensitive `BigDecimal.equals` would make `0` ≠ `0.00` in record comparisons. |
@@ -115,14 +119,17 @@ Scenarios:
 | `edge` | `src/test/resources/input/acctdata-edge.txt` | 7 | unsorted keys, negative amounts, −0, max values, non-zero debit as first and later record (D-1), non-ISO reissue dates (D-3), blank fields |
 | `empty` | empty file | 0 | immediate end of file |
 | `missing-input` | no `ACCTFILE` | – | open error, status 35, abend 999 |
+| `outfile-full`, `arryfile-full`, `vbrcfile-full` | sample, with that DD on `/dev/full` | 1 | first `WRITE` to that file fails: status 34, abend 999, earlier records of the other files kept |
+| `outfile-no-dir` | sample, `OUTFILE` in a missing directory | – | output open error, status 30, abend 999 |
 
 Tests:
 
 | Test class | Checks |
 |---|---|
-| `CobolParityTest` | per scenario: `OUTFILE` and `VBRCFILE` **byte-identical**; `ARRYFILE` identical except the 2 documented sign bytes; SYSOUT identical after the documented display mapping; record counts; z/OS RDW variant has the same logical records; missing input abends identically |
-| `LiveCobolOracleTest` | recompiles and reruns the COBOL program and checks the committed golden files are still what it produces (skipped if `cobc` is absent; CI installs it) |
-| `AccountExtractJobTest` | each business rule on hand-built records: 2525.00 rule, carry-forward, `COPY_SOURCE`, array constants, key order, reissue date, RDWs, abends |
+| `CobolParityTest` | per scenario: `OUTFILE` and `VBRCFILE` **byte-identical**; `ARRYFILE` identical except the 2 documented sign bytes; SYSOUT identical after the documented display mapping; record counts; z/OS RDW variant has the same logical records; every abend scenario has identical SYSOUT, file status and partial outputs |
+| `LiveCobolOracleTest` | recompiles and reruns the COBOL program for every scenario and checks the committed golden files are still what it produces (skipped if `cobc` is absent; CI installs it) |
+| `AccountExtractJobTest` | each business rule on hand-built records: 2525.00 rule, carry-forward, `COPY_SOURCE`, array constants, key order, reissue date, RDWs, VB records, read-error abend, other abends |
+| `AccountFileTest` | status `00` in key order, `10` at (and after) end of file, empty file, keyed hit and status `23` miss |
 | `CodecTest`, `DateFormatConverterTest`, `FileStatusTest`, `Cbact01cApplicationTest` | codecs, every `COBDATFT` path, status formatting, CLI |
 
 ### Platform differences in the oracle

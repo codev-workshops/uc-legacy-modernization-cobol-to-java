@@ -9,6 +9,7 @@ import java.io.PrintStream;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.Objects;
+import java.util.Optional;
 
 /**
  * Java 17 port of CBACT01C: reads every account in key order and writes, per account, one {@code
@@ -31,6 +32,7 @@ public final class AccountExtractJob {
 
   private final JobOptions options;
   private final PrintStream sysout;
+  private final InputOpener inputOpener;
 
   /** {@code CODATECN-0UT-DATE}: working storage that keeps its contents between calls. */
   private String dateOutputBuffer = " ".repeat(DateFormatConverter.BUFFER_LENGTH);
@@ -45,8 +47,13 @@ public final class AccountExtractJob {
    * @param sysout where the program's {@code DISPLAY} output goes
    */
   public AccountExtractJob(JobOptions options, PrintStream sysout) {
+    this(options, sysout, AccountFile::open);
+  }
+
+  AccountExtractJob(JobOptions options, PrintStream sysout, InputOpener inputOpener) {
     this.options = Objects.requireNonNull(options, "options");
     this.sysout = Objects.requireNonNull(sysout, "sysout");
+    this.inputOpener = Objects.requireNonNull(inputOpener, "inputOpener");
   }
 
   /**
@@ -58,37 +65,57 @@ public final class AccountExtractJob {
    */
   public Summary run(Datasets datasets) {
     sysout.println("START OF EXECUTION OF PROGRAM CBACT01C");
-    AccountFile accounts = openInput(datasets.acctFile());
+    AccountInput accounts = openAccountFile(datasets.acctFile());
     try (FixedRecordWriter outFile =
             openFixed(datasets.outFile(), AccountOutputRecord.RECORD_LENGTH, "OUTFILE");
         FixedRecordWriter arrayFile =
             openFixed(datasets.arryFile(), AccountArrayRecord.RECORD_LENGTH, "ARRAYFILE");
         VariableRecordWriter vbFile = openVariable(datasets.vbrcFile())) {
       int count = 0;
-      for (String raw : accounts) {
-        Account account = parse(raw);
-        displayAccount(account);
-        write(outFile, toOutputRecord(account).toBytes());
-        write(arrayFile, toArrayRecord(account).toBytes());
-        StatusRecord statusRecord = new StatusRecord(account.id(), account.activeStatus());
-        BalanceRecord balanceRecord =
-            new BalanceRecord(
-                account.id(),
-                account.currentBalance(),
-                account.creditLimit(),
-                account.reissueDate().substring(0, 4));
-        sysout.println("VBRC-REC1:" + statusRecord.text());
-        sysout.println("VBRC-REC2:" + balanceRecord.text());
-        write(vbFile, statusRecord);
-        write(vbFile, balanceRecord);
-        sysout.println(raw);
+      Optional<String> record = getNextAccount(accounts);
+      while (record.isPresent()) {
+        processAccount(record.get(), outFile, arrayFile, vbFile);
+        sysout.println(record.get());
         count++;
+        record = getNextAccount(accounts);
       }
+      closeAccountFile(accounts);
       sysout.println("END OF EXECUTION OF PROGRAM CBACT01C");
       return new Summary(count, count, count, count * 2);
     } catch (IOException e) {
       throw abend(FileStatus.forOutput(e), "error closing output file", e);
     }
+  }
+
+  /**
+   * Status handling of paragraph {@code 1000-ACCTFILE-GET-NEXT}: {@code 00} returns the record,
+   * {@code 10} ends the loop, anything else abends.
+   */
+  private Optional<String> getNextAccount(AccountInput accounts) {
+    ReadResult result = accounts.readNext();
+    if (result instanceof ReadResult.Found found) {
+      return Optional.of(found.record());
+    }
+    if (result instanceof ReadResult.EndOfFile) {
+      return Optional.empty();
+    }
+    sysout.println("ERROR READING ACCOUNT FILE");
+    throw abend(result.status(), "error reading ACCTFILE", null);
+  }
+
+  /** The {@code PERFORM}s of paragraph {@code 1000-ACCTFILE-GET-NEXT} for a record read. */
+  private void processAccount(
+      String raw,
+      FixedRecordWriter outFile,
+      FixedRecordWriter arrayFile,
+      VariableRecordWriter vbFile) {
+    Account account = parse(raw);
+    displayAccount(account);
+    write(outFile, toOutputRecord(account).toBytes());
+    write(arrayFile, toArrayRecord(account).toBytes());
+    VariableRecords variableRecords = toVariableRecords(account);
+    write(vbFile, variableRecords.statusRecord());
+    write(vbFile, variableRecords.balanceRecord());
   }
 
   /** Paragraph {@code 1300-POPUL-ACCT-RECORD}. */
@@ -128,6 +155,21 @@ public final class AccountExtractJob {
     return new AccountArrayRecord(account.id(), balances);
   }
 
+  /** Paragraph {@code 1500-POPUL-VBRC-RECORD}, including its two {@code DISPLAY}s. */
+  VariableRecords toVariableRecords(Account account) {
+    VariableRecords records =
+        new VariableRecords(
+            new StatusRecord(account.id(), account.activeStatus()),
+            new BalanceRecord(
+                account.id(),
+                account.currentBalance(),
+                account.creditLimit(),
+                account.reissueDate().substring(0, 4)));
+    sysout.println("VBRC-REC1:" + records.statusRecord().text());
+    sysout.println("VBRC-REC2:" + records.balanceRecord().text());
+    return records;
+  }
+
   private Account parse(String raw) {
     try {
       return Account.parse(raw);
@@ -162,15 +204,25 @@ public final class AccountExtractJob {
   }
 
   /** Paragraph {@code 0000-ACCTFILE-OPEN}. */
-  private AccountFile openInput(Path path) {
+  private AccountInput openAccountFile(Path path) {
     try {
-      return AccountFile.open(path);
+      return inputOpener.open(path);
     } catch (AccountFile.InvalidAccountFileException e) {
       sysout.println("ERROR OPENING ACCTFILE");
       throw abend(FileStatus.ATTRIBUTE_CONFLICT, e.getMessage(), e);
     } catch (IOException e) {
       sysout.println("ERROR OPENING ACCTFILE");
       throw abend(FileStatus.forInputOpen(e), "cannot open ACCTFILE " + path, e);
+    }
+  }
+
+  /** Paragraph {@code 9000-ACCTFILE-CLOSE}. */
+  private void closeAccountFile(AccountInput accounts) {
+    try {
+      accounts.close();
+    } catch (IOException e) {
+      sysout.println("ERROR CLOSING ACCOUNT FILE");
+      throw abend(FileStatus.forOutput(e), "error closing ACCTFILE", e);
     }
   }
 
@@ -236,6 +288,20 @@ public final class AccountExtractJob {
    * @param vbrcFile {@code VBRCFILE}: {@code RECFM=VB, LRECL=84}
    */
   public record Datasets(Path acctFile, Path outFile, Path arryFile, Path vbrcFile) {}
+
+  /**
+   * {@code VBRC-REC1} and {@code VBRC-REC2} for one account.
+   *
+   * @param statusRecord {@code VBRC-REC1}, written by {@code 1550-WRITE-VB1-RECORD}
+   * @param balanceRecord {@code VBRC-REC2}, written by {@code 1575-WRITE-VB2-RECORD}
+   */
+  record VariableRecords(StatusRecord statusRecord, BalanceRecord balanceRecord) {}
+
+  /** Opens {@code ACCTFILE}; tests substitute inputs that fail. */
+  @FunctionalInterface
+  interface InputOpener {
+    AccountInput open(Path path) throws IOException;
+  }
 
   /**
    * Record counts of one run.

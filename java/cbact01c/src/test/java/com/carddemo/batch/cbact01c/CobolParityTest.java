@@ -5,8 +5,10 @@ import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertNull;
+import static org.junit.jupiter.api.Assumptions.assumeTrue;
 
 import com.carddemo.batch.cbact01c.JobOptions.CycleDebitPolicy;
+import java.nio.file.Files;
 import java.nio.file.Path;
 import java.util.List;
 import java.util.stream.Stream;
@@ -14,6 +16,7 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.Arguments;
+import org.junit.jupiter.params.provider.EnumSource;
 import org.junit.jupiter.params.provider.MethodSource;
 
 /**
@@ -94,16 +97,29 @@ class CobolParityTest {
     assertEquals(0x10, java.vbrcFile()[1], "RDW of a 12-byte record is 16");
   }
 
-  @Test
-  void missingInputAbendsLikeCobol(@TempDir Path dir) {
-    JavaRun java = JavaRun.of(dir.resolve("no-such-file"), dir, ORACLE_OPTIONS);
-    OracleOutput cobol = OracleOutput.load("missing-input");
+  /**
+   * Abend paths: open failures and {@code WRITE} failures ({@code /dev/full}). SYSOUT, the abend
+   * and every record written before the abend must match the COBOL run.
+   */
+  @ParameterizedTest
+  @EnumSource(
+      value = OracleScenario.class,
+      names = {"MISSING_INPUT", "OUTFILE_FULL", "ARRYFILE_FULL", "VBRCFILE_FULL", "OUTFILE_NO_DIR"})
+  void abendsLikeCobol(OracleScenario scenario, @TempDir Path dir) {
+    assumeTrue(
+        !scenario.oracleEnv.containsValue("/dev/full") || Files.exists(Path.of("/dev/full")),
+        "/dev/full is not available");
+    JavaRun java = JavaRun.of(scenario.datasets(dir), ORACLE_OPTIONS);
+    OracleOutput cobol = OracleOutput.load(scenario.goldenName);
     assertAll(
         () -> assertEquals(999 % 256, cobol.rc()),
         () -> assertNotNull(java.abend()),
         () -> assertEquals(AbendException.USER_ABEND, java.abend().abendCode()),
-        () -> assertEquals(FileStatus.FILE_NOT_FOUND, java.abend().fileStatus()),
-        () -> assertEquals(cobol.sysoutAsZos(), java.sysout()));
+        () -> assertEquals(scenario.abendStatus, java.abend().fileStatus()),
+        () -> assertEquals(cobol.sysoutAsZos(), java.sysout()),
+        () -> assertArrayEquals(cobol.outFile(), java.outFile()),
+        () -> assertArrayEquals(cobol.arryFileAsZos(), java.arryFile()),
+        () -> assertArrayEquals(cobol.vbrcFile(), java.vbrcFile()));
   }
 
   private static int differingBytes(byte[] a, byte[] b) {

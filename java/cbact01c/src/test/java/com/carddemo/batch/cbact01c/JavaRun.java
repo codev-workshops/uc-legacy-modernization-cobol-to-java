@@ -19,12 +19,16 @@ record JavaRun(
     AbendException abend) {
 
   static JavaRun of(Path input, Path workDir, JobOptions options) {
-    Datasets datasets =
+    return of(
         new Datasets(
             input,
             workDir.resolve("OUTFILE"),
             workDir.resolve("ARRYFILE"),
-            workDir.resolve("VBRCFILE"));
+            workDir.resolve("VBRCFILE")),
+        options);
+  }
+
+  static JavaRun of(Datasets datasets, JobOptions options) {
     ByteArrayOutputStream log = new ByteArrayOutputStream();
     AccountExtractJob.Summary summary = null;
     AbendException abend = null;
@@ -42,9 +46,10 @@ record JavaRun(
         abend);
   }
 
+  /** Missing outputs, and redirected devices such as {@code /dev/full}, read as empty. */
   private static byte[] readIfPresent(Path path) {
     try {
-      return Files.exists(path) ? Files.readAllBytes(path) : new byte[0];
+      return Files.isRegularFile(path) ? Files.readAllBytes(path) : new byte[0];
     } catch (IOException e) {
       throw new UncheckedIOException(e);
     }
